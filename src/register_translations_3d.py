@@ -20,21 +20,20 @@ def register_translations_3d(vol1, vol2):
       err     Difference between estidx and refidx.
     """
 
-    # Take Fourer transform of both volumes and compute the phase correlation factors:
-    hats1 = fft.fftn(vol1)  # compute centered Fourier transform
-    hats2 = fft.fftn(vol2)
+    ref_spectrum = fft.fftn(vol1)
+    query_spectrum = fft.fftn(vol2)
+    np.conjugate(query_spectrum, out=query_spectrum)
+    # Reuse the wider FFT buffer to preserve mixed-precision multiplication.
+    cross = ref_spectrum if ref_spectrum.dtype.itemsize > query_spectrum.dtype.itemsize else query_spectrum
+    np.multiply(ref_spectrum, query_spectrum, out=cross)
+    del ref_spectrum, query_spectrum
 
-    tmp1 = hats1 * np.conj(hats2)
-    tmp2 = abs(tmp1)
+    magnitude = np.abs(cross)
+    magnitude[magnitude < 2 * np.finfo(vol1.dtype).eps] = 1
+    np.divide(cross, magnitude, out=cross)
+    del magnitude
 
-    bool_idx = tmp2 < 2 * np.finfo(vol1.dtype).eps
-    tmp2[bool_idx] = 1  # avoid division by zero
-
-    # The numerator for these indices is small anyway:
-    rhat = tmp1 / tmp2
-
-    # Compute the relative shift between the images to within 1 pixel accuracy:
-    r = fft.ifftn(rhat).real
+    r = fft.ifftn(cross, overwrite_x=True).real
     ii = np.argmax(r)
 
     # Find the center:

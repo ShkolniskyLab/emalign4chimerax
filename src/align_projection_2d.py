@@ -28,8 +28,8 @@ def compute_commonlines_aux(Rj, candidate_rots, L):
             cij = Rk @ clvec
             cji = Rj @ clvec
 
-            alphaij = math.atan2(cij[1], cij[0])
-            alphaji = math.atan2(cji[1], cji[0])
+            alphaij = math.atan2(cij[1, 0], cij[0, 0])
+            alphaji = math.atan2(cji[1, 0], cji[0, 0])
 
             alphaij = alphaij + np.pi
             alphaji = alphaji + np.pi
@@ -45,6 +45,35 @@ def compute_commonlines_aux(Rj, candidate_rots, L):
             Mkj[k] = 1
 
     return Ckj, Cjk, Mkj
+
+
+def common_lines_batched(Rj, candidates, bins):
+    # Keep the original scalar path for other input precisions.
+    if candidates.dtype != np.float64 or Rj.dtype != np.float64:
+        return compute_commonlines_aux(Rj, candidates, bins)
+    k = candidates.transpose(2, 1, 0)
+    dot = k[:, 0, 2]*Rj[0, 2] + k[:, 1, 2]*Rj[1, 2] + k[:, 2, 2]*Rj[2, 2]
+    mask = dot < 0.999
+    cross = np.cross(k[:, 2, :], Rj[2, :])
+    col = cross[:, :, None]
+    a = (k @ col)[:, :2, 0]
+    b = (Rj @ col)[:, :2, 0]
+
+    def angles(v):
+        return (np.arctan2(v[:, 1], v[:, 0]) + np.pi) / (2*np.pi) * bins
+
+    x, y = angles(a), angles(b)
+    first = np.where(mask, np.rint(x).astype(int) % bins, -1)
+    second = np.where(mask, np.rint(y).astype(int) % bins, -1)
+    valid = mask.astype(int)
+    halfway = (np.abs(x - np.floor(x) - 0.5) <= 1e-9) | (np.abs(y - np.floor(y) - 0.5) <= 1e-9)
+    tiny = (np.max(np.abs(a), axis=1) < 1e-12) | (np.max(np.abs(b), axis=1) < 1e-12)
+    borderline = ((halfway | tiny) & mask) | (np.abs(dot - 0.999) < 1e-12)
+    for idx in np.flatnonzero(borderline):
+        # Preserve original strides and scalar matmul, atan2, rounding and threshold.
+        u, v, ok = compute_commonlines_aux(Rj, candidates[:, :, idx:idx+1], bins)
+        first[idx], second[idx], valid[idx] = u[0], v[0], ok[0]
+    return first, second, valid
 
 
 def align_projection(projs, vol, inds_ref, starting_t, opt=None, log=None, show_log=False):
@@ -136,40 +165,7 @@ def align_projection(projs, vol, inds_ref, starting_t, opt=None, log=None, show_
     Mkj = np.zeros((Nrot, Nprojs), dtype=int)
     for j in range(Nprojs):
         Rj = np.transpose(rots_ref[:, :, j])
-        for k in range(Nrot):
-            Rk = np.transpose(candidate_rots[:, :, k])
-
-            # The following is an optimization of np.dot(Rk[:,2],Rj[:,2])
-            dot_RkRj = Rk[0, 2] * Rj[0, 2] + Rk[1, 2] * Rj[1, 2] + Rk[2, 2] * Rj[2, 2]
-            if dot_RkRj < 0.999:
-                Rk3 = Rk[2, :]
-                Rj3 = Rj[2, :]
-
-                clvec = np.array([[Rk3[1] * Rj3[2] - Rk3[2] * Rj3[1]],
-                                  [Rk3[2] * Rj3[0] - Rk3[0] * Rj3[2]],
-                                  [Rk3[0] * Rj3[1] - Rk3[1] * Rj3[0]]])
-
-                cij = Rk @ clvec
-                cji = Rj @ clvec
-
-                alphaij = math.atan2(cij[1], cij[0])
-                alphaji = math.atan2(cji[1], cji[0])
-
-                alphaij = alphaij + np.pi
-                alphaji = alphaji + np.pi
-
-                l_ij = alphaij / (2 * np.pi) * L
-                l_ji = alphaji / (2 * np.pi) * L
-
-                ckj = int(round(l_ij) % L)
-                cjk = int(round(l_ji) % L)
-
-                # Convert the returned indices ckj and cjk into 1-based
-                Ckj[k, j] = ckj
-                Cjk[k, j] = cjk
-                Mkj[k, j] = 1
-
-    # t2 = time.perf_counter()
+        Ckj[:, j], Cjk[:, j], Mkj[:, j] = common_lines_batched(Rj, candidate_rots, L)
 
     max_s = int(np.round(0.2 * np.size(projs_hat, 0)))  # set the maximum shift
     s_step = 0.5

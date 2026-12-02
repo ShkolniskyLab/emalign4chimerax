@@ -1,434 +1,99 @@
-import math
+from concurrent.futures import ThreadPoolExecutor
 import time
 import numpy as np
-from chimerax.map_fit import fitcmd
-from chimerax.map_fit.fitmap import map_overlap_and_correlation as calculate_stats
 from chimerax.map_data import arraygrid
 from chimerax.core.errors import UserError
-from . import align_volumes_3d, reshift_vol, fastrotate3d
-from .common_finufft import cryo_downsample, cryo_crop
-from .utils import automask
+from chimerax.geometry import Place, Places
 
-MSG_PREFIX = "_______ | "
+_UNSPECIFIED = object()
 
 
 def register_emalign_command(logger):
-    from chimerax.core.commands import CmdDesc, register
-    from chimerax.core.commands import IntArg
+    from chimerax.core.commands import BoolArg, CmdDesc, StringArg, IntArg, NoneArg, Or, register
     from chimerax.map.mapargs import MapArg
 
-    emalign_desc = CmdDesc(
-        required=[
-            ('ref_map', MapArg),
-        ],
-        keyword=[
-            ('query_map', MapArg)
-
-        ],
-        optional=[
-            ('downsample', IntArg),
-            ('projections', IntArg)
-        ],
-        required_arguments=['ref_map', 'query_map'],
-        synopsis='Perform EM-alignment of two density maps'
-    )
-    register('volume emalign', emalign_desc, emalign, logger=logger)
+    desc = CmdDesc(
+        required=[('ref_map', MapArg)],
+        optional=[('downsample', Or(IntArg, NoneArg)), ('projections', IntArg)],
+        keyword=[('query_map', MapArg), ('method', StringArg),
+                 ('mask', BoolArg), ('refine', BoolArg), ('show_log', BoolArg),
+                 ('show_param', BoolArg)],
+        hidden=('method', 'downsample', 'projections', 'mask'),
+        required_arguments=['query_map'],
+        synopsis='Align a query density map to a reference map')
+    register('volume emalign', desc, emalign, logger=logger)
 
 
-def emalign(session, ref_map, query_map, downsample=64, projections=25, mask=False, show_log=True, show_param=True,
-            refine=False):
-    log = session.logger
+def emalign(session, ref_map, query_map, downsample=_UNSPECIFIED, projections=None, mask=None,
+            show_log=True, show_param=True, refine=True, method=None):
+    # Parse obsolete options only to explain the migration before touching either input.
+    if method is not None or downsample is not _UNSPECIFIED or projections is not None or mask is not None:
+        raise UserError('EMalign now uses V3. Remove method, downsample, projections and mask. '
+                        'Use: volume emalign #1 queryMap #2')
+    if ref_map is query_map:
+        raise UserError('Choose two different volumes')
+    for volume in (ref_map, query_map):
+        data = volume.data
+        if not np.allclose(data.cell_angles, 90, rtol=0, atol=1e-5):
+            raise UserError('EMalign requires orthogonal grid cells')
+        if not np.isfinite(data.origin).all() or not np.isfinite(data.step).all() or min(data.step) <= 0:
+            raise UserError('EMalign requires finite origins and positive, finite voxel sizes')
+        for axes in (np.asarray(data.rotation), volume.scene_position.matrix[:, :3]):
+            if not (np.allclose(axes.T @ axes, np.eye(3), atol=1e-5)
+                    and np.isclose(np.linalg.det(axes), 1)):
+                raise UserError('EMalign requires proper rotations for native and scene axes')
+        if not np.isfinite(volume.scene_position.origin()).all():
+            raise UserError('EMalign requires finite scene coordinates')
 
-    # Calculate overlap and correlation (calculated using only data above contour level from first map):
-    overlap_before, corr_before, corr_m_before = calculate_stats(query_map, ref_map, False)
+    return _emalign_v3(session, ref_map, query_map, show_log, show_param, refine)
 
-    print_to_log(log, "-" * 17 + "\nDetailed Log:\n" + "-" * 17, show_log=show_log)
 
+def _scene_grid(ref_map, values, step, name, symmetries):
+    # Solvers work along array axes. Bake native rotation and scene placement into the grid header.
     ref = ref_map.data
-    query = query_map.data
-
-    # Save original parameters of ref_map and query_map: {origin, step, cell_angles, rotation, symmetries, name}
-    ref_dict = {}
-    query_dict = {}
-    keys = ["origin", "step", "cell_angles", "rotation", "symmetries", "name"]
-    ref_map_values = [ref.origin, ref.step, ref.cell_angles, ref.rotation, ref.symmetries, ref.name]
-    query_map_values = [query.origin, query.step, query.cell_angles, query.rotation, query.symmetries, query.name]
-    for i in range(len(keys)):
-        ref_dict[keys[i]] = ref_map_values[i]
-        query_dict[keys[i]] = query_map_values[i]
-
-    grid_ref_map = ref_map.full_matrix().T
-    grid_query_map = query_map.full_matrix().T
-
-    ref_vol = np.ascontiguousarray(grid_ref_map)
-    query_vol = np.ascontiguousarray(grid_query_map)
-
-    ref_vol, query_vol = validate_input(ref_vol, query_vol)
-
-    class Struct:
-        pass
-
-    opt = Struct()
-    opt.Nprojs = projections
-    opt.downsample = downsample
-
-    # Grid size:
-    N_ref = np.shape(ref_vol)[0]
-    N_query = np.shape(query_vol)[0]
-
-    # Pixel:
-    pixel_ref = ref_dict.get("step")[0]
-    pixel_query = query_dict.get("step")[0]
-
-    # Start the stopwatch to measure run-time:
-    t1 = time.perf_counter()
-
-    # Create copies of the volumes to run the alignment on:
-    ref_vol_copy = ref_vol.copy()
-    query_vol_copy = query_vol.copy()
-
-    if mask:
-        print_to_log(log, f"{get_time_stamp(t1)} Using masking to align volumes above contour levels",
-                     show_log=show_log)
-        ref_vol_threshold = np.float64(ref_map.minimum_surface_level)
-        query_vol_threshold = np.float64(query_map.minimum_surface_level)
-        ref_vol_copy = automask(ref_vol_copy, ref_vol_threshold)
-        query_vol_copy = automask(query_vol_copy, query_vol_threshold)
-
-    if round(pixel_query, 2) == round(pixel_ref, 2):
-        if N_ref != N_query:
-            # We downsample the large volume to the grid size of the small volume:
-            if N_ref > N_query:
-                # Downsample ref_vol from N_ref to N_query:
-                print_to_log(log,
-                             f"{get_time_stamp(t1)} Downsampling the reference volume to grid size {N_query},{N_query},{N_query}",
-                             show_log=show_log)
-                ref_vol_ds = cryo_downsample(ref_vol_copy, (N_query, N_query, N_query))
-
-                opt.options = [False]
-
-                # At this point both volumes are the same dimension, run the alignment:
-                bestR, bestdx, reflect, query_vol_aligned = align_volumes_3d.align_volumes(ref_vol_ds,
-                                                                                           query_vol_copy,
-                                                                                           starting_t=t1,
-                                                                                           opt=opt,
-                                                                                           show_log=show_log,
-                                                                                           session=session)
-                if reflect:
-                    print_to_log(log, f"{get_time_stamp(t1)} Flipping query volume before alignment", show_log=show_log)
-                    query_vol = np.flip(query_vol, axis=2)
-
-                # Rotate the volumes:
-                print_to_log(log, f"{get_time_stamp(t1)} Applying the calculated rotation to the original volume",
-                             show_log=show_log)
-                query_vol_aligned = fastrotate3d.fastrotate3d(query_vol, bestR)
-
-                # Translate the volumes:
-                print_to_log(log, f"{get_time_stamp(t1)} Shifting the original volume\n", show_log=show_log)
-                bestdx = (pixel_query / pixel_ref) * bestdx
-                if (np.round(bestdx) == bestdx).all():
-                    # Use fast method:
-                    query_vol_aligned = reshift_vol.reshift_vol_int(query_vol_aligned, bestdx)
-                else:
-                    query_vol_aligned = reshift_vol.reshift_vol(query_vol_aligned, bestdx)
-
-                query_vol_aligned = query_vol_aligned.astype(np.float32)
-            else:
-                # Downsample query_vol_copy_ds from N_query to N_ref:
-                print_to_log(log,
-                             f"{get_time_stamp(t1)} Downsampling the query volume to grid size {N_ref},{N_ref},{N_ref}",
-                             show_log=show_log)
-                query_vol_copy_ds = cryo_downsample(query_vol_copy, (N_ref, N_ref, N_ref))
-
-                opt.options = [False]
-
-                bestR, bestdx, reflect, vol_aligned = align_volumes_3d.align_volumes(ref_vol_copy,
-                                                                                     query_vol_copy_ds,
-                                                                                     starting_t=t1,
-                                                                                     opt=opt,
-                                                                                     show_log=show_log,
-                                                                                     session=session)
-
-                if reflect:
-                    print_to_log(log, f"{get_time_stamp(t1)} Flipping query volume before alignment", show_log=show_log)
-                    query_vol = np.flip(query_vol, axis=2)
-
-                # Rotate the volumes:
-                print_to_log(log, f"{get_time_stamp(t1)} Applying the calculated rotation to the original volume",
-                             show_log=show_log)
-                query_vol_aligned = fastrotate3d.fastrotate3d(query_vol, bestR)
-
-                # Translate the volumes:
-                print_to_log(log, f"{get_time_stamp(t1)} Shifting the original volume\n", show_log=show_log)
-                bestdx = (pixel_ref / pixel_query) * bestdx
-                if (np.round(bestdx) == bestdx).all():
-                    # Use fast method:
-                    query_vol_aligned = reshift_vol.reshift_vol_int(query_vol_aligned, bestdx)
-                else:
-                    query_vol_aligned = reshift_vol.reshift_vol(query_vol_aligned, bestdx)
-
-                query_vol_aligned = query_vol_aligned.astype(np.float32)
-        else:
-            opt.masking = mask
-            original_ref_vol = ref_vol.copy()
-            original_query_vol = query_vol.copy()
-
-            bestR, bestdx, reflect, query_vol_aligned = align_volumes_3d.align_volumes(ref_vol_copy,
-                                                                                       query_vol_copy,
-                                                                                       starting_t=t1,
-                                                                                       opt=opt,
-                                                                                       show_log=show_log,
-                                                                                       session=session,
-                                                                                       original_vol1=original_ref_vol,
-                                                                                       original_vol2=original_query_vol)
-    else:
-        # Check the ratio between the pixels and grid sizes:
-        ref_ratio = (pixel_ref * N_ref) / N_query
-        query_ratio = (pixel_query * N_query) / N_ref
-
-        # Handling a diviation of more than 1% in the pixel and grids ratios:
-        if pixel_ref * 1.01 < query_ratio:
-            # We need to enlarge the pixel_ref to query_ratio:
-            print_to_log(log, f"{get_time_stamp(t1)} Calculating new pixel size for reference volume",
-                         show_log=show_log)
-            pixel_ref = query_ratio
-        elif pixel_query * 1.01 < ref_ratio:
-            # We need to enlarge the pixel_query to ref_ratio:
-            print_to_log(log, f"{get_time_stamp(t1)} Calculating new pixel size for query volume", show_log=show_log)
-            pixel_query = ref_ratio
-
-        if pixel_query > pixel_ref:
-            # query_vol has the bigger pixel size ---> downsample ref_vol to N_ref_ds and then crop it to N_query:
-            N_ref_ds = round(N_ref * (pixel_ref / pixel_query))
-
-            # Downsample ref_vol from N_ref to N_ref_ds:
-            print_to_log(log,
-                         f"{get_time_stamp(t1)} Downsampling the reference volume to grid size {N_ref_ds},{N_ref_ds},{N_ref_ds}",
-                         show_log=show_log)
-            ref_vol_ds = cryo_downsample(ref_vol_copy, (N_ref_ds, N_ref_ds, N_ref_ds))
-
-            # Crop ref_vol from N_ref_ds to N_query:
-            print_to_log(log,
-                         f"{get_time_stamp(t1)} Cropping the reference volume to grid size {N_query},{N_query},{N_query}",
-                         show_log=show_log)
-            ref_vol_cropped = cryo_crop(ref_vol_ds.copy(), (N_query, N_query, N_query))
-
-            opt.options = [False]
-
-            # At this point both volumes are the same dimension, run the alignment:
-            bestR, bestdx, reflect, query_vol_aligned = align_volumes_3d.align_volumes(ref_vol_cropped,
-                                                                                       query_vol_copy,
-                                                                                       starting_t=t1,
-                                                                                       opt=opt,
-                                                                                       show_log=show_log,
-                                                                                       session=session)
-            if reflect:
-                print_to_log(log, f"{get_time_stamp(t1)} Flipping query volume before alignment", show_log=show_log)
-                query_vol = np.flip(query_vol, axis=2)
-
-            # Rotate the volumes:
-            print_to_log(log, f"{get_time_stamp(t1)} Applying the calculated rotation to the original volume",
-                         show_log=show_log)
-            query_vol_aligned = fastrotate3d.fastrotate3d(query_vol, bestR)
-
-            # Translate the volumes:
-            print_to_log(log, f"{get_time_stamp(t1)} Shifting the original volume\n", show_log=show_log)
-            bestdx = (pixel_query / pixel_ref) * bestdx
-            if (np.round(bestdx) == bestdx).all():
-                # Use fast method:
-                query_vol_aligned = reshift_vol.reshift_vol_int(query_vol_aligned, bestdx)
-            else:
-                query_vol_aligned = reshift_vol.reshift_vol(query_vol_aligned, bestdx)
-
-            query_vol_aligned = query_vol_aligned.astype(np.float32)
-
-        elif pixel_ref > pixel_query:  # ref_vol has the bigger pixel size and the smaller volume size
-            N_query_ds = round(N_query * (pixel_query / pixel_ref))
-
-            # Downsample query_vol_copy_ds from N_query to N_query_ds:
-            print_to_log(log,
-                         f"{get_time_stamp(t1)} Downsampling the query volume to grid size {N_query_ds},{N_query_ds},{N_query_ds}",
-                         show_log=show_log)
-            query_vol_copy_ds = cryo_downsample(query_vol_copy, (N_query_ds, N_query_ds, N_query_ds))
-
-            # Crop query_vol from N_ref_ds to N_ref:
-            print_to_log(log, f"{get_time_stamp(t1)} Cropping the query volume to grid size {N_ref},{N_ref},{N_ref}",
-                         show_log=show_log)
-            query_vol_copy_cropped = cryo_crop(query_vol_copy_ds.copy(), (N_ref, N_ref, N_ref))
-
-            opt.options = [False]
-
-            bestR, bestdx, reflect, vol_aligned = align_volumes_3d.align_volumes(ref_vol_copy,
-                                                                                 query_vol_copy_cropped,
-                                                                                 starting_t=t1,
-                                                                                 opt=opt,
-                                                                                 show_log=show_log,
-                                                                                 session=session)
-
-            if reflect:
-                print_to_log(log, f"{get_time_stamp(t1)} Flipping query volume before alignment", show_log=show_log)
-                query_vol = np.flip(query_vol, axis=2)
-
-            # Rotate the volumes:
-            print_to_log(log, f"{get_time_stamp(t1)} Applying the calculated rotation to the original volume",
-                         show_log=show_log)
-            query_vol_aligned = fastrotate3d.fastrotate3d(query_vol, bestR)
-
-            # Translate the volumes:
-            print_to_log(log, f"{get_time_stamp(t1)} Shifting the original volume\n", show_log=show_log)
-            bestdx = (pixel_ref / pixel_query) * bestdx
-            if (np.round(bestdx) == bestdx).all():
-                # Use fast method:
-                query_vol_aligned = reshift_vol.reshift_vol_int(query_vol_aligned, bestdx)
-            else:
-                query_vol_aligned = reshift_vol.reshift_vol(query_vol_aligned, bestdx)
-
-            query_vol_aligned = query_vol_aligned.astype(np.float32)
-
-        else:
-            opt.masking = mask
-            original_ref_vol = ref_vol.copy()
-            original_query_vol = query_vol.copy()
-
-            bestR, bestdx, reflect, query_vol_aligned = align_volumes_3d.align_volumes(ref_vol_copy,
-                                                                                       query_vol_copy,
-                                                                                       starting_t=t1,
-                                                                                       opt=opt,
-                                                                                       show_log=show_log,
-                                                                                       session=session,
-                                                                                       original_vol1=original_ref_vol,
-                                                                                       original_vol2=original_query_vol)
-
-    t2 = time.perf_counter()
-    print_to_log(log, f"Aligning the volumes using EMalign took {t2 - t1:.2f} seconds\n")
-    print_param(log, bestR, bestdx, reflect, show_param)
-
-    # Create GridData object with aligned query_vol but with the original query_map parameters:
-    aligned_map_grid_data = arraygrid.ArrayGridData(query_vol_aligned.T, origin=ref_dict.get("origin"),
-                                                    step=query_dict.get("step"),
-                                                    cell_angles=query_dict.get("cell_angles"),
-                                                    rotation=query_dict.get("rotation"),
-                                                    symmetries=query_dict.get("symmetries"),
-                                                    name=query_dict.get("name"))
-
-    # Replace the data in the original query_map:
-    query_map.replace_data(aligned_map_grid_data)
-
-    overlap, corr, corr_m = calculate_stats(query_map, ref_map, False)
-
-    # Perform additional refinement with Fit in Map:
-    if refine:
-        print_to_log(log, "Applying 'Fit in Map' to perform additional refinement:")
-        # Run fitmap to fit query_map in ref_map:
-        fitcmd.fit_map_in_map(query_map, ref_map, metric="correlation", envelope=True, zeros=False, shift=True,
-                              rotate=True, move_whole_molecules=True, map_atoms=None,
-                              max_steps=2000, grid_step_min=0.01, grid_step_max=0.5, log=log)
-
-    print_to_log(log, "-" * 88)
-    print_to_log(log, "Stats before alignment:")
-    print_to_log(log,
-                 f"correlation = {corr_before:.4f}, correlation about mean = {corr_m_before:.4f}, overlap = {overlap_before:.3f}")
-    print_to_log(log, "-" * 88)
-    print_to_log(log, "Stats after alignning with EMalign:")
-    print_to_log(log, f"correlation = {corr:.4f}, correlation about mean = {corr_m:.4f}, overlap = {overlap:.3f}")
-    print_to_log(log, "-" * 88)
-
-    if refine:
-        print_to_log(log, "Stats after refining with Fit in Map:")
-        overlap, corr, corr_m = calculate_stats(query_map, ref_map, False)
-        print_to_log(log, f"correlation = {corr:.4f}, correlation about mean = {corr_m:.4f}, overlap = {overlap:.3f}")
-        print_to_log(log, "-" * 88)
-
-    if ref_dict.get("origin") != query_dict.get("origin"):
-        print_to_log(log, "NOTICE: query volume origin changed from " + str(query_dict.get("origin")) + " to " + str(ref_dict.get("origin")))
-
-
-# -------------------------------------------------------------------------------------------------------------------- #
-# --------------------------------------------- Helper Functions: ---------------------------------------------------- #
-# -------------------------------------------------------------------------------------------------------------------- #
-def generate_points_and_distances(shape):
-    x, y, z = np.indices(shape)
-    center = np.array(shape) // 2
-    distances = np.sqrt((x - center[0]) ** 2 + (y - center[1]) ** 2 + (z - center[2]) ** 2)
-    points = np.column_stack((x.flatten(), y.flatten(), z.flatten()))
-    distances = distances.flatten()
-    return points, distances
-
-
-def calc_3D_radius(density_map, energy_fraction=0.90):
-    shape = density_map.shape
-    # print("Create a list of all points and their distances from the center")
-    points, distances = generate_points_and_distances(shape)
-
-    # Compute the energy at each point
-    # print("Compute the total energy")
-    energy_values = density_map.flatten() ** 2
-
-    # Sort distances and corresponding energy values
-    # print("Sort distances and corresponding energy values")
-    sorted_indices = np.argsort(distances)
-    sorted_distances = distances[sorted_indices]
-    sorted_energy_values = energy_values[sorted_indices]
-
-    # Compute the cumulative energy
-    # print("Compute cumulative energy")
-    cumulative_energy = np.cumsum(sorted_energy_values)
-
-    # Total energy
-    total_energy = cumulative_energy[-1]
-
-    # Find the radius where cumulative energy reaches the specified fraction
-    # print("Find the radius where cumulative energy reaches the specified fraction")
-    target_energy = total_energy * energy_fraction
-    radius_index = np.searchsorted(cumulative_energy, target_energy)
-
-    return sorted_distances[radius_index]
-
-
-def validate_input(ref_vol, query_vol):
-    # Handle the case where ref_vol is 4D:
-    if (ref_vol.ndim == 4) and (ref_vol.shape[-1] == 1):
-        ref_vol = np.squeeze(ref_vol)
-    elif ref_vol.ndim != 3:
-        raise UserError("Volumes must be three-dimensional or four-dimensional with singleton first dimension ")
-
-    # Handle the case where query_vol is 4D:
-    if (query_vol.ndim == 4) and (query_vol.shape[-1] == 1):
-        query_vol = np.squeeze(query_vol)
-    elif query_vol.ndim != 3:
-        raise UserError("Volumes must be three-dimensional or four-dimensional with singleton first dimension ")
-
-    if not ((ref_vol.shape[1] == ref_vol.shape[0]) and (ref_vol.shape[2] == ref_vol.shape[0])
-            and (ref_vol.shape[0] % 2 == 0)):
-        raise UserError("All three dimensions of input volumes must be equal and even")
-
-    if not ((query_vol.shape[1] == query_vol.shape[0]) and (query_vol.shape[2] == query_vol.shape[0])
-            and (query_vol.shape[0] % 2 == 0)):
-        raise UserError("All three dimensions of input volumes must be equal and even")
-
-    return ref_vol, query_vol
-
-
-def print_param(log, bestR, bestdx, reflection, show_param):
+    scene = ref_map.scene_position
+    axes = scene.matrix[:, :3] @ np.asarray(ref.rotation)
+    return arraygrid.ArrayGridData(values, origin=tuple(scene * ref.origin), step=step,
+                                   cell_angles=ref.cell_angles, rotation=tuple(map(tuple, axes)),
+                                   name=name, symmetries=symmetries)
+
+
+def _emalign_v3(session, ref_map, query_map, show_log, show_param, refine):
+    from .v3 import align_pose, render_array
+
+    started = time.perf_counter()
+    ref_grid, query_grid = [(v.full_matrix().T, np.asarray(v.data.origin), np.asarray(v.data.step))
+                            for v in (ref_map, query_map)]
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        try:
+            pose, diagnostics = align_pose(ref_grid, query_grid, pool, session=session, refine=refine)
+            aligned = render_array(query_grid, ref_grid, pose, pool)
+        except ValueError as error:
+            raise UserError(str(error)) from error
+    for message in diagnostics:
+        if message.startswith(('emalign:', 'axes:')):
+            session.logger.warning(message)
+        elif show_log:
+            session.logger.info(message)
+    # Convert the axis-aligned solver coordinates to the maps' original scene coordinates.
+    scene_pose = _solver_frame(ref_map) * Place(matrix=pose[:3]) * _solver_frame(query_map).inverse()
     if show_param:
-        log.info('Rotation:')
-        log.info(f'[[{bestR[0, 0]:.3f} {bestR[0, 1]:.3f} {bestR[0, 2]:.3f}],')
-        log.info(f'[{bestR[1, 0]:.3f} {bestR[1, 1]:.3f} {bestR[1, 2]:.3f}]')
-        log.info(f'[{bestR[2, 0]:.3f} {bestR[2, 1]:.3f} {bestR[2, 2]:.3f}]]')
-        log.info(f'Translation:\n [{bestdx[0]:.3f}, {bestdx[1]:.3f}, {bestdx[2]:.3f}]')
-        log.info(f'Reflection:\n {reflection}\n')
-
-
-def print_to_log(log, msg, show_log=True):
+        session.logger.info(f'V3 query scene to reference scene (XYZ, angstroms):\n{scene_pose.matrix}')
+    query_to_scene = scene_pose * query_map.scene_position
+    symmetries = query_map.data.symmetries
+    if symmetries:
+        symmetries = Places([query_to_scene * s * query_to_scene.inverse() for s in symmetries])
+    output = _scene_grid(ref_map, aligned, ref_map.data.step, query_map.data.name, symmetries)
+    query_map.replace_data(output)
+    query_map.scene_position = Place()
+    # Ordinary MRC save uses displayed bounds and native sampling. Keep display sampling automatic.
+    query_map.new_region(*query_map.full_region()[:2])
     if show_log:
-        log.info(msg)
+        session.logger.info(f'EMalign V3 completed in {time.perf_counter() - started:.2f} s')
 
 
-def get_time_stamp(starting_t):
-    full_t = (time.perf_counter() - starting_t) / 60
-    t_minutes = math.floor(full_t)
-    t_seconds = (full_t - t_minutes) * 60
-    t_minutes_stamp = "0" + str(t_minutes) if t_minutes < 10 else str(t_minutes)
-    t_seconds_stamp = str(t_seconds)[0:5] if t_seconds >= 10 else "0" + str(t_seconds)[0:4]
-    time_stamp = t_minutes_stamp + ":" + t_seconds_stamp + " |  "
-    return time_stamp
+def _solver_frame(volume):
+    from chimerax.geometry import translation
+    origin = np.asarray(volume.data.origin)
+    rotation = Place(axes=np.asarray(volume.data.rotation).T)
+    return volume.scene_position * translation(origin) * rotation * translation(-origin)

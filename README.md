@@ -1,65 +1,47 @@
-# EMalign - ChimeraX Bundle
+# EMalign for ChimeraX
 
-EMalign is an algorithm for aligning maps with respect to rotation, reflection, and translation.
+EMalign 0.3.0 uses V3–200 to align two density maps of the same structure. The maps must be finite real volumes with equally sized cubic arrays, orthogonal grid axes and positive voxel spacings. Each grid may have its own origin, per-axis spacing and rotation. The models may have independent positions in the scene.
 
-This bundle is deigned to be installed as a plugin to ChimeraX.
+## Install in ChimeraX
 
-Note that the algorithm is aimed to align two maps of the same structure (for example, two half maps), and not to fit a small structure into a larger one.
-The two maps can have different dimensions and pixel size, but should represent similar structures.
+The release checks use ChimeraX 1.12 on Linux x86_64. A clean installation needs network access to download FINUFFT from PyPI. The tested version is 2.5.1. For a local wheel, enter the following in the ChimeraX command line, substituting the wheel's path, then restart ChimeraX.
 
-You can also install the plugin through the ChimeraX toolshed at https://cxtoolshed.rbvi.ucsf.edu/apps/chimeraxemalign
-
-<h2>Install EMalign</h2>
-<h3>Install EMalign from source code:</h3>
-
-* Download the emalign4chimerax folder and save it in the designated directory (PATH=emalign4chimerax folder).
-* Open ChimeraX and run the following commands in the command line bar at the bottom of the screen:
-   
-```
-   devel build PATH\emalign
-   devel install PATH\emalign
-   devel clean PATH\emalign
+```text
+toolshed install "/path/to/chimerax_emalign-0.3.0-py3-none-any.whl"
 ```
 
-* Restart ChimeraX, then the EMalign tool should appear in the toolbar:
+To build the wheel from a clean source checkout, use the directory containing `bundle_info.xml`. The wheel is written under `dist/`. The bundle declares FINUFFT, SciPy, NumPy and the required ChimeraX modules as dependencies.
 
+```text
+devel build "/path/to/emalign4chimerax-github-upload"
+```
 
-   <img src="images/img.png" width="600" alt="screenshot of ChimeraX toolbar"/>
+## Try the included maps
 
+1. Open `tests/test_data/map_ref_2660.mrc` and then `tests/test_data/map_transformed_2660.mrc`.
+2. Open **Tools → Volume Data → EMalign**. With the maps opened in this order, the new tool selects the first as the reference and the second as the query. Check these selections if other maps are open. Click **Align**.
+3. To save the aligned query, use the commands below with the model ID shown for your query. Open the saved file and check that its density overlays the displayed aligned map.
 
-<h2>User Guide</h2>
-1. Opening the EMalign tool:
+```text
+save "/path/to/aligned-2660.mrc" models #2 format mrc
+open "/path/to/aligned-2660.mrc"
+```
 
-Open ChimeraX and navigate to the 'Volume' menu. Select the EMalign tool from the list.
+**Align** and the basic command both enable **Refine with Fit in Map**. Use the first command for a final alignment. The second explicitly requests the coarse alignment, which can have a larger positional error.
 
-<img src="images/step 1.png" width="600" alt="guide step 1"/>
+```text
+volume emalign #1 queryMap #2
+volume emalign #1 queryMap #2 refine false
+```
 
-2. Selecting maps:
+Run each comparison from the original query. Successful alignment replaces the open query's data and places it on the full reference grid in scene coordinates. To reopen the result alongside the original reference file in a new session, leave the reference model in its original scene position before aligning. For a rotated reference frame, ChimeraX encodes rotation in an MRC label. Readers must recognize that label to reproduce the orientation verified here with ChimeraX. For an old command that includes `method`, `downsample`, `projections` or `mask`, remove those options and choose the refinement setting explicitly.
 
-In the EMalign tool window, select the reference map and the query map from the dropdown menus.
+## What V3 computes
 
-<img src="images/step 2.png" width="600" alt="guide step 2"/>
+[Alignment pipeline diagram and measured performance](docs/pipeline-and-performance.md)
 
-3. Setting alignment parameters:
+The CPU search uses working grids capped at 100³ and 200³. One starting pose comes from 25 projections on a 64³ grid. Refinement averages each input onto a grid capped at 120³, applies a Gaussian with σ = 4 Å, and uses the 98.5th percentile of the processed query density as its envelope level. The final sampling step uses the original query and the composed transform. On symmetric maps a good density fit may select a symmetry-equivalent subunit.
 
-Set the parameters for alignment, such as rotation, translation, and reflection options.
+The ChimeraX tool uses CPU rendering. The Linux experiment CLI also offers NVIDIA OpenCL rendering. [Standalone CLI and benchmark](experiments/v3-200/README.md) · [0.3.0 acceptance checks](docs/v3-only-acceptance.md) · [Earlier V3 measurements](docs/v3-release-validation.md)
 
-Adjust these settings as needed for your specific use case.
-
-<img src="images/step 3.png" width="600" alt="guide step 3"/>
-
-4. Running the alignment:
-
-Click the 'Align' button to start the alignment process. 
-
-The tool will automatically handle the alignment and provide a progress log when finished.
-
-<img src="images/step 4.png" width="600" alt="guide step 4"/>
-
-5. Viewing the aligned maps:
-
-Once the alignment is complete, you can view the aligned maps directly in ChimeraX. 
-
-The aligned maps will be displayed, and you can further analyze or manipulate them as needed.
-
-<img src="images/step 5.png" width="600" alt="guide step 5"/>
+To run the tests, use a Python environment with ChimeraX 1.12 modules and their compiled libraries, Qt, FINUFFT, NumPy, SciPy, mrcfile and pytest. From the checkout run `python -m pytest -q tests`.

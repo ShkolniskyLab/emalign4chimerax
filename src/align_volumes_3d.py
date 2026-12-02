@@ -77,7 +77,7 @@ def align_volumes(vol1, vol2, starting_t=None, opt=None, show_log=True, session=
     return bestR, bestdx, reflect, vol2aligned
 
 
-def align_ds_volumes(vol1_ds, vol2_ds, Nprojs=25, starting_t=0.0, log=None, show_log=False, reselect_random=True):
+def align_ds_volumes(vol1_ds, vol2_ds, Nprojs=25, starting_t=0.0, log=None, show_log=False, reselect_random=True, rng=None):
     corr_ds_before = round(calculate_chimerax_correlation(vol1_ds, vol2_ds, center_data=False), 4)
     if reselect_random:
         print_to_log(log, MSG_PREFIX + f"Alignning downsampled volumes:", show_log=show_log)
@@ -90,7 +90,8 @@ def align_ds_volumes(vol1_ds, vol2_ds, Nprojs=25, starting_t=0.0, log=None, show
     sz_Rots = np.size(Rots, 2)
 
     print_to_log(log, f"{get_time_stamp(starting_t)} Generating {Nprojs} reference projections", show_log=show_log)
-    rand_inds = np.random.randint(sz_Rots, size=Nprojs * 2)
+    rng = np.random if rng is None else rng
+    rand_inds = rng.randint(sz_Rots, size=Nprojs * 2)
 
     inds_to_align = rand_inds[0:Nprojs]
     inds_to_ref = rand_inds[Nprojs:]
@@ -110,7 +111,7 @@ def align_ds_volumes(vol1_ds, vol2_ds, Nprojs=25, starting_t=0.0, log=None, show
     if reselect_random and (output_parameters[3] < corr_ds_before * 1.10):
         # In the case where the results are still not well aligned, try another random selection and run just once more:
         print_to_log(log, MSG_PREFIX + f"Re-alignning downsampled volumes with different rotation matrices", show_log=show_log)
-        R_est_1, estdx_ds_1, reflect_1, corr_v_1 = align_ds_volumes(vol1_ds, vol2_ds, starting_t=starting_t, Nprojs=Nprojs, log=log, show_log=show_log, reselect_random=False)
+        R_est_1, estdx_ds_1, reflect_1, corr_v_1 = align_ds_volumes(vol1_ds, vol2_ds, starting_t=starting_t, Nprojs=Nprojs, log=log, show_log=show_log, reselect_random=False, rng=rng)
         if corr_v_1 > output_parameters[3]:
             output_parameters = R_est_1, estdx_ds_1, reflect_1, corr_v_1
 
@@ -362,29 +363,16 @@ def downsample_volumes(downsample, log, n_1, n_2, show_log, starting_t, vol1, vo
     It ensures that we can't align volumes with different sizes and that we can't align volumes without downsampling,
     if the volumes are > 256 pixels.
     """
-    if n_1[0] == n_2[0]:
-        n = n_1[0]
-        n_ds = downsample
-        if downsample is None:
-            assert n <= 256, "Input volume is more than 256 pixels, must downsample"
-            print_to_log(log,
-                         f"{get_time_stamp(starting_t)} Downsampling volumes from {n},{n},{n} to {n_ds},{n_ds},{n_ds}",
-                         show_log=show_log)
-            vol1_ds = cryo_downsample(vol1, (n_ds, n_ds, n_ds))
-            vol2_ds = cryo_downsample(vol2, (n_ds, n_ds, n_ds))
-        else:
-            assert downsample <= n, "Downsample must be less than input volume size"
-            print_to_log(log,
-                         f"{get_time_stamp(starting_t)} Downsampling volumes from {n},{n},{n} to {n_ds},{n_ds},{n_ds}",
-                         show_log=show_log)
-            vol1_ds = cryo_downsample(vol1, (n_ds, n_ds, n_ds))
-            vol2_ds = cryo_downsample(vol2, (n_ds, n_ds, n_ds))
-    else:
-        assert n_1[0] == n_2[0], "Input volumes have different sizes"
-        vol1_ds = vol1
-        vol2_ds = vol2
-
-    return vol1_ds, vol2_ds
+    assert n_1[0] == n_2[0], "Input volumes have different sizes"
+    n = n_1[0]
+    if downsample is None:
+        assert n <= 256, "Input volume is more than 256 pixels, must downsample"
+        return vol1, vol2
+    assert downsample <= n, "Downsample must be less than input volume size"
+    print_to_log(log, f"{get_time_stamp(starting_t)} Downsampling volumes from {n} to {downsample}",
+                 show_log=show_log)
+    shape = (downsample,) * 3
+    return cryo_downsample(vol1, shape), cryo_downsample(vol2, shape)
 
 
 def calculate_chimerax_correlation(map1, map2, center_data=True):
