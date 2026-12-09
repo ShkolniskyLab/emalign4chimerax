@@ -1,4 +1,4 @@
-"""Run fixed-grid V3–200 on two MRC maps and write a full-size aligned MRC."""
+"""Run fixed-grid V3-200 on two MRC maps and write a full-size aligned MRC."""
 import argparse
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +21,7 @@ def main():
     parser.add_argument('--threads', type=int, default=10)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--smooth-fit', action='store_true',
-                       help='Refine V3 on reduced maps (up to 120³) smoothed at σ=4 Å')
+                       help='Refine V3 on reduced maps (up to 120^3) smoothed at sigma=4 A')
     modes.add_argument('--fit', type=float, nargs=2, metavar=('REF_CONTOUR', 'QUERY_CONTOUR'),
                         help='Run ChimeraX Fit in Map with the supplied density levels')
     args = parser.parse_args()
