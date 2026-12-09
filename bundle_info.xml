@@ -8,15 +8,21 @@ When uploaded to the ChimeraX toolshed, the bundle will be displayed without the
   	    minSessionVersion="1" maxSessionVersion="1">
 
   <!-- Additional information about bundle source -->
-  <Author>'Yoel Shkolnisky'</Author>
+  <Author>Yoel Shkolnisky, Liran Raanan Cohen</Author>
   <Email>yoelsh@tauex.tau.ac.il</Email>
   <URL>https://github.com/ShkolniskyLab/emalign4chimerax</URL>
 
   <!-- Synopsis is a one-line description.
        Description is a full multi-line description -->
-  <Synopsis>EM alignment algorithm</Synopsis>
+  <Synopsis>Automatic alignment of two density maps</Synopsis>
   <Description>
-Align density maps by rotation, translation and reflection using V3–200, with ChimeraX Fit in Map refinement enabled by default.
+Fully automatic alignment of two density maps of the same structure, such as two half maps or two maps from different datasets.
+EMalign finds the rotation, shift and handedness (mirror image or not) that bring one map onto the other.
+It needs no starting position and no information about symmetry.
+The two maps may have different box sizes and voxel sizes; each must be a cube.
+By default the result is refined with ChimeraX Fit in Map.
+Open it from Tools, Volume Data, EMalign, or use the command "volume emalign #1 queryMap #2".
+Please cite: Harpaz Y, Shkolnisky Y. Three-dimensional alignment of density maps in cryo-electron microscopy. Biological Imaging 3, e8 (2023).
   </Description>
 
   <!-- Categories is a list where this bundle should appear -->
