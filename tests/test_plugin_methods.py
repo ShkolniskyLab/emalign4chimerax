@@ -67,7 +67,85 @@ def test_v3_saved_reflected_density(session, tmp_path, refine):
         session.models.close([v for v in (ref, query, reopened) if v is not None])
 
 
-@pytest.mark.parametrize('bad', ['shape', 'nan', 'constant', 'skew', 'unequal'])
+@pytest.mark.parametrize('refine', [False, True])
+@pytest.mark.parametrize('variant', ['smaller box', 'larger box', 'coarser voxels'])
+def test_different_box_and_voxel_sizes(session, tmp_path, refine, variant):
+    # 0.1.3 aligned maps with different grid and voxel sizes; V3 must too.
+    peaks = [(10, 12, 16), (26, 15, 8), (18, 28, 26), (13, 8, 31)]
+    n, ref_step = 40, np.array([1., 1., 1.])
+
+    def density(m, step, origin):
+        k, j, i = np.indices((m,) * 3)
+        x, y, z = (origin[a] + step * idx for a, idx in enumerate((i, j, k)))
+        return sum((a + 1) * np.exp(-((x-px)**2/8 + (y-py)**2/6 + (z-pz)**2/11))
+                   for a, (px, py, pz) in enumerate(peaks)).astype(np.float32)
+    m, q_step, q_origin = {'smaller box': (32, 1., np.array([4., 4., 4.])),
+                           'larger box': (52, 1., np.array([-6., -6., -6.])),
+                           'coarser voxels': (30, 4 / 3, np.zeros(3))}[variant]
+    ref_values = density(n, 1., np.zeros(3))
+    ref = model(session, ref_values, (0., 0., 0.), tuple(ref_step))
+    q_values = density(m, q_step, q_origin)
+    query = model(session, q_values[:, :, ::-1].copy(), tuple(q_origin), (q_step,) * 3)
+    try:
+        query.position = translation((-4., 6., 3.)) * rotation((1, 3, 2), 41.)
+        # A displayed surface contour, as in the GUI: Fit in Map uses it as the envelope.
+        run(session, f'volume #{query.id_string} style surface level 0.5')
+        option = '' if refine else ' refine false'
+        run(session, f'volume emalign #{ref.id_string} queryMap #{query.id_string}{option}')
+        assert query.data.size == ref.data.size
+        grid = query.scene_position * query.data.ijk_to_xyz_transform
+        ref_grid = ref.scene_position * ref.data.ijk_to_xyz_transform
+        np.testing.assert_allclose(grid.matrix, ref_grid.matrix, atol=1e-5)
+        # A perfect alignment returns the query's own trilinear values at the reference peaks.
+        from scipy.ndimage import map_coordinates
+        points = np.asarray(peaks, dtype=float)
+        expected = map_coordinates(q_values, ((points - q_origin) / q_step)[:, ::-1].T, order=1)
+        np.testing.assert_allclose(query.interpolated_values(points, point_xform=Place(), step=1),
+                                   expected, atol=.15)
+        path = tmp_path / 'aligned.mrc'
+        run(session, f'save "{path}" models #{query.id_string} format mrc')
+        reopened = run(session, f'open "{path}" format mrc')[0]
+        np.testing.assert_array_equal(query.full_matrix(), reopened.full_matrix())
+        session.models.close([reopened])
+        np.testing.assert_array_equal(ref.full_matrix(), ref_values)
+    finally:
+        session.models.close([ref, query])
+
+
+@pytest.mark.parametrize('method', ['fitmap', 'smooth'])
+def test_refinement_calls_chimerax_fit_in_map(session, method):
+    # As in 0.1.x, "Refine with Fit in Map" (the default) runs ChimeraX Fit in Map with the same options;
+    # the hidden refineMethod smooth keeps the reduced-grid refinement and must not call it.
+    from chimerax.map_fit import fitcmd
+    peaks = [(10, 12, 16), (26, 15, 8), (18, 28, 26), (13, 8, 31)]
+    k, j, i = np.indices((40,) * 3)
+    values = sum((a + 1) * np.exp(-((i-x)**2/8 + (j-y)**2/6 + (k-z)**2/11))
+                 for a, (x, y, z) in enumerate(peaks)).astype(np.float32)
+    ref = model(session, values)
+    query = model(session, values[:, :, ::-1].copy(), (3., -2., 5.))
+    try:
+        query.position = translation((-4., 6., 3.)) * rotation((1, 3, 2), 41.)
+        run(session, f'volume #{query.id_string} style surface level 0.5')
+        option = '' if method == 'fitmap' else ' refineMethod smooth'
+        with patch.object(fitcmd, 'fit_map_in_map', wraps=fitcmd.fit_map_in_map) as fit:
+            run(session, f'volume emalign #{ref.id_string} queryMap #{query.id_string}{option}')
+        if method == 'fitmap':
+            assert fit.call_count == 1
+            kw = fit.call_args.kwargs
+            assert (kw['metric'], kw['envelope'], kw['max_steps']) == ('correlation', True, 2000)
+        else:
+            fit.assert_not_called()
+        np.testing.assert_allclose(query.scene_position.matrix, Place().matrix, atol=1e-12)
+        grid = query.scene_position * query.data.ijk_to_xyz_transform
+        np.testing.assert_allclose(grid.matrix, (ref.scene_position * ref.data.ijk_to_xyz_transform).matrix,
+                                   atol=1e-5)
+        np.testing.assert_allclose(query.interpolated_values(np.asarray(peaks, float), point_xform=Place(), step=1),
+                                   np.arange(1, 5), atol=.15)
+    finally:
+        session.models.close([ref, query])
+
+
+@pytest.mark.parametrize('bad', ['shape', 'nan', 'constant', 'skew'])
 def test_reject_invalid_before_replacing_query(session, bad):
     ref_data = np.arange(32**3, dtype=np.float32).reshape((32,) * 3)
     query_data = ref_data.copy()
@@ -77,8 +155,6 @@ def test_reject_invalid_before_replacing_query(session, bad):
         query_data[5, 5, 5] = np.nan
     elif bad == 'constant':
         query_data.fill(0)
-    elif bad == 'unequal':
-        query_data = query_data[::2, ::2, ::2]
     angles = (90., 90., 75.) if bad == 'skew' else (90., 90., 90.)
     ref = model(session, ref_data)
     query = model(session, query_data, cell_angles=angles)
