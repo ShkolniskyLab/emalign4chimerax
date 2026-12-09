@@ -116,7 +116,12 @@ Harpaz Y, Shkolnisky Y. Three-dimensional alignment of density maps in cryo-elec
 ## Authors
 
 Yoel Shkolnisky (Tel Aviv University).
-Contributor: Liran Raanan Cohen (EMalign 0.3).
+
+Contributors:
+- Yuval Abeles: the first ChimeraX version of EMalign (0.1).
+- Liran Raanan Cohen: EMalign 0.3.
+
+The original EMalign algorithm is by Yael Harpaz and Yoel Shkolnisky (see the paper above).
 
 Information for developers, including how the method works and how to run the tests, is in [docs/DEVELOPERS.md](docs/DEVELOPERS.md).
 

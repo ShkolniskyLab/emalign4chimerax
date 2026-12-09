@@ -8,7 +8,7 @@ When uploaded to the ChimeraX toolshed, the bundle will be displayed without the
   	    minSessionVersion="1" maxSessionVersion="1">
 
   <!-- Additional information about bundle source -->
-  <Author>Yoel Shkolnisky, Liran Raanan Cohen</Author>
+  <Author>Yoel Shkolnisky, Yuval Abeles, Liran Raanan Cohen</Author>
   <Email>yoelsh@tauex.tau.ac.il</Email>
   <URL>https://github.com/ShkolniskyLab/emalign4chimerax</URL>
 
