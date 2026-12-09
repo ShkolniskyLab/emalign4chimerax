@@ -6,6 +6,7 @@ from scipy import ndimage
 from scipy.sparse import csr_matrix
 
 from .v3_solver import solve
+from .v3_extra import extra_starts, refit_rank
 
 
 def _validate_pair(reference, query):
@@ -22,8 +23,9 @@ def _validate_pair(reference, query):
             raise ValueError(f'{label} densities must be finite and representable in float32')
         if low == high:
             raise ValueError(f'{label} is constant')
-    if reference[0].shape != query[0].shape:
-        raise ValueError('V3 requires equally sized cubic maps')
+    # The two maps may differ in box size and voxel size: each is reduced to its own working
+    # grid, the solver keeps separate origins and steps, and the output samples the query
+    # on the reference grid.
 
 
 def _area_weights(src, dst):
@@ -69,13 +71,26 @@ def coarse_pose(ref_grid, query_grid, pool, stages, report_scores=False):
     _validate_pair(ref_grid, query_grid)
     starts = None
     diagnostics = []
-    for n in dict.fromkeys(min(len(ref_grid[0]), cap) for cap in (100, 200)):
+    sizes = tuple(dict.fromkeys(min(len(ref_grid[0]), cap) for cap in (100, 200)))
+    for n in sizes:
         t = perf_counter()
         r, ro, rs = working_grid(ref_grid, n, pool)
         q, qo, qs = working_grid(query_grid, n, pool)
         stages[f'grid_{n}_s'] = perf_counter() - t
         t = perf_counter()
+        first = starts is None
         starts = solve(r, q, ro, rs, qo, qs, starts=starts, seed=114)
+        if first:
+            extra, count, timings = extra_starts((r, ro, rs), (q, qo, qs), starts)
+            stages.update(timings)
+            stages['screened_orientations'] = count
+            if extra:
+                added = solve(r, q, ro, rs, qo, qs, starts=extra, seed=114)
+                starts = sorted(starts + added, key=lambda row: -row['score'])
+        if n == sizes[-1]:
+            t_rank = perf_counter()
+            starts = refit_rank((r, ro, rs), (q, qo, qs), starts)
+            stages['fresh_rank_s'] = perf_counter() - t_rank
         stages[f'solve_{n}_s'] = perf_counter() - t
         winner = starts[0]
         diagnostics.extend(winner['warnings'])

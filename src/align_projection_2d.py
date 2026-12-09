@@ -76,6 +76,33 @@ def common_lines_batched(Rj, candidates, bins):
     return first, second, valid
 
 
+class _NoSupportedRotation(ValueError):
+    """An entire projection lacks positive support for any candidate rotation."""
+
+
+def _without_dc(rays):
+    # Rays already have unit energy. Remove the mean and normalize the remaining signal.
+    ac = rays.copy()
+    ac[0] = 0
+    norms = np.linalg.norm(ac, axis=0)
+    valid = np.isfinite(norms) & (norms > 1e-13)
+    np.divide(ac, norms, out=ac, where=valid)
+    ac[:, ~valid] = 0
+    return ac
+
+
+def _rotation_scores(correlations):
+    """Rank rotations with finite comparisons and at least one positive match."""
+    support = np.count_nonzero(correlations > 0, axis=1)
+    valid = (support > 0) & np.isfinite(correlations).all(axis=1)
+    if not valid.any():
+        raise _NoSupportedRotation("no rotation has valid common-line correlations")
+    scores = np.full(len(support), -np.inf)
+    scores[valid] = correlations[valid].sum(axis=1) / support[valid]
+    best = int(np.argmax(scores))
+    return best, scores[best], scores[valid].mean()
+
+
 def align_projection(projs, vol, inds_ref, starting_t, opt=None, log=None, show_log=False):
     """
     This function aligns given projection in a given volume.
@@ -184,23 +211,26 @@ def align_projection(projs, vol, inds_ref, starting_t, opt=None, log=None, show_
     corrs = np.zeros((n_projs, 2))  # statistics on common-lines matching
     shifts = np.zeros((2, n_projs))
 
-    for projidx in range(n_projs):
-        cross_corr_m = np.zeros((Nrot, Nprojs))
-        for j in range(Nprojs):
-            iidx = np.array(np.where(Mkj[:, j] != 0)).T
-            conv_hat = (projs_hat[:, Ckj[iidx, j], projidx].conj() * refprojs_hat[:, Cjk[iidx, j], j]).reshape(
-                (n_r, np.size(iidx, axis=0)))  # size of (n_rxsize(iidx))
-            temp_corr = np.real(s_phases.conj().T @ conv_hat)
-            cross_corr_m[iidx, j] = temp_corr.max(axis=0, initial=0).reshape(iidx.shape)
-        # Calculating the mean of each row in cross_corr_m:
-        cross_corr = (np.sum(cross_corr_m, axis=1) / np.sum(cross_corr_m > 0, axis=1)).reshape((Nrot, 1))
-        # Find estimated rotation:
-        bestRscore = np.amax(cross_corr)
-        bestRidx = np.array(np.where(cross_corr == bestRscore))[0, 0]
-        meanRscore = np.mean(cross_corr)
-        corrs[projidx, 0] = bestRscore
-        corrs[projidx, 1] = meanRscore
-        Rots_est[:, :, projidx] = candidate_rots[:, :, bestRidx]
+    def score_projections(projs_hat, refprojs_hat):
+        for projidx in range(n_projs):
+            cross_corr_m = np.zeros((Nrot, Nprojs))
+            for j in range(Nprojs):
+                iidx = np.array(np.where(Mkj[:, j] != 0)).T
+                conv_hat = (projs_hat[:, Ckj[iidx, j], projidx].conj() * refprojs_hat[:, Cjk[iidx, j], j]).reshape(
+                    (n_r, np.size(iidx, axis=0)))  # size of (n_rxsize(iidx))
+                temp_corr = np.real(s_phases.conj().T @ conv_hat)
+                cross_corr_m[iidx, j] = temp_corr.max(axis=0, initial=0).reshape(iidx.shape)
+            bestRidx, bestRscore, meanRscore = _rotation_scores(cross_corr_m)
+            corrs[projidx, 0] = bestRscore
+            corrs[projidx, 1] = meanRscore
+            Rots_est[:, :, projidx] = candidate_rots[:, :, bestRidx]
+
+    try:
+        score_projections(projs_hat, refprojs_hat)
+    except _NoSupportedRotation:
+        # Opposite map means can make every shifted common-line score nonpositive.
+        # Rescore all projections consistently, reusing the grids and Fourier rays.
+        score_projections(_without_dc(projs_hat), _without_dc(refprojs_hat))
 
     return Rots_est, shifts, corrs
 

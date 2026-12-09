@@ -61,15 +61,18 @@ def _emalign(ref, query, ro, rs, qo, qs, seed):
         return ndimage.affine_transform(vol, np.diag(scale), offset=offset,
                                         output_shape=(n,)*3, order=1, prefilter=False)
     from .align_volumes_3d import align_ds_volumes
-    rot, dx, hand, _ = align_ds_volumes(coarse(ref, rs), coarse(query, qs),
-                                        Nprojs=25, starting_t=time.perf_counter(),
-                                        show_log=False, rng=np.random.RandomState(seed))
+    candidates = align_ds_volumes(coarse(ref, rs), coarse(query, qs), Nprojs=25,
+                                  starting_t=time.perf_counter(), show_log=False,
+                                  rng=np.random.RandomState(seed), return_both=True)
     P = np.eye(3)[[1,0,2]]
-    rot = P @ rot @ P @ np.diag([1.,1.,(-1.)**int(hand)])
     rc = ro+(np.array(ref.shape)-1)*rs/2
     qc = qo+(np.array(query.shape)-1)*qs/2
-    # Sub-voxel differences in the library's rotation pivot are refined by NCC.
-    return _pose(rot, rc-rot@qc-spacing*np.asarray(dx))
+    seeds = []
+    for name, (rot, dx, hand, _) in zip(('emalign', 'emalign-other-hand'), candidates):
+        rot = P @ rot @ P @ np.diag([1.,1.,(-1.)**int(hand)])
+        # Sub-voxel differences in the library's rotation pivot are refined by NCC.
+        seeds.append((name, _pose(rot, rc-rot@qc-spacing*np.asarray(dx))))
+    return seeds
 
 
 def _interpolate(volume, coords, step):
@@ -141,7 +144,7 @@ def solve(ref, query, ref_origin, ref_step, query_origin, query_step, starts=Non
     if starts is None:
         seeds = [('identity', np.eye(4))]
         try:
-            seeds.append(('emalign', _emalign(ref, query, ro, rs, qo, qs, seed)))
+            seeds.extend(_emalign(ref, query, ro, rs, qo, qs, seed))
         except (ArithmeticError, RuntimeError, ValueError, AssertionError, np.linalg.LinAlgError) as exc:
             warnings.append('emalign: '+repr(exc))
         try:

@@ -1,6 +1,7 @@
 import math
 import time
 import numpy as np
+from operator import itemgetter
 from numpy import linalg as la
 from .common_finufft import cryo_downsample
 from .cryo_project_itay_finufft import cryo_project
@@ -77,7 +78,8 @@ def align_volumes(vol1, vol2, starting_t=None, opt=None, show_log=True, session=
     return bestR, bestdx, reflect, vol2aligned
 
 
-def align_ds_volumes(vol1_ds, vol2_ds, Nprojs=25, starting_t=0.0, log=None, show_log=False, reselect_random=True, rng=None):
+def align_ds_volumes(vol1_ds, vol2_ds, Nprojs=25, starting_t=0.0, log=None, show_log=False, reselect_random=True, rng=None, *, return_both=False):
+    """Return the best coarse estimate, or the best estimate for each hand (winner first)."""
     corr_ds_before = round(calculate_chimerax_correlation(vol1_ds, vol2_ds, center_data=False), 4)
     if reselect_random:
         print_to_log(log, MSG_PREFIX + f"Alignning downsampled volumes:", show_log=show_log)
@@ -96,26 +98,27 @@ def align_ds_volumes(vol1_ds, vol2_ds, Nprojs=25, starting_t=0.0, log=None, show
     inds_to_align = rand_inds[0:Nprojs]
     inds_to_ref = rand_inds[Nprojs:]
 
-    R_est, R_est_J = fast_alignment_3d(vol1_ds, vol2_ds, inds_to_align, inds_to_ref, Rots, Nprojs, starting_t, log=log, show_log=show_log)
-    R_est, estdx_ds, reflect, corr_v = calculate_alignment_parameters(vol1_ds, vol2_ds, R_est, R_est_J)
+    def estimate(align_indices, ref_indices, verbose):
+        rotations = fast_alignment_3d(vol1_ds, vol2_ds, align_indices, ref_indices,
+                                      Rots, Nprojs, starting_t, log=log, show_log=verbose)
+        return _alignment_candidates(vol1_ds, vol2_ds, *rotations)
 
-    output_parameters = R_est, estdx_ds, reflect, corr_v
+    candidates = estimate(inds_to_align, inds_to_ref, show_log)
+    threshold = corr_ds_before * 1.10
+    if max(candidate[3] for candidate in candidates) < threshold:
+        print_to_log(log, MSG_PREFIX + "Switching assignment of rotation matrices and re-alignning", show_log=show_log)
+        candidates.extend(estimate(inds_to_ref, inds_to_align, False))
 
-    if output_parameters[3] < corr_ds_before * 1.10:
-        print_to_log(log, MSG_PREFIX + f"Switching assignment of rotation matrices and re-alignning", show_log=show_log)
-        R_est_rev, R_est_J_rev = fast_alignment_3d(vol1_ds, vol2_ds, inds_to_ref, inds_to_align, Rots, Nprojs, starting_t, log=log, show_log=False)
-        R_est_rev, estdx_ds_rev, reflect_rev, corr_v_rev = calculate_alignment_parameters(vol1_ds, vol2_ds, R_est_rev, R_est_J_rev)
-        if corr_v_rev > corr_v:
-            output_parameters = R_est_rev, estdx_ds_rev, reflect_rev, corr_v_rev
+    if reselect_random and max(candidate[3] for candidate in candidates) < threshold:
+        print_to_log(log, MSG_PREFIX + "Re-alignning downsampled volumes with different rotation matrices", show_log=show_log)
+        candidates.extend(align_ds_volumes(vol1_ds, vol2_ds, Nprojs, starting_t, log, show_log,
+                                           reselect_random=False, rng=rng, return_both=True))
 
-    if reselect_random and (output_parameters[3] < corr_ds_before * 1.10):
-        # In the case where the results are still not well aligned, try another random selection and run just once more:
-        print_to_log(log, MSG_PREFIX + f"Re-alignning downsampled volumes with different rotation matrices", show_log=show_log)
-        R_est_1, estdx_ds_1, reflect_1, corr_v_1 = align_ds_volumes(vol1_ds, vol2_ds, starting_t=starting_t, Nprojs=Nprojs, log=log, show_log=show_log, reselect_random=False, rng=rng)
-        if corr_v_1 > output_parameters[3]:
-            output_parameters = R_est_1, estdx_ds_1, reflect_1, corr_v_1
-
-    return output_parameters[0], output_parameters[1], output_parameters[2], output_parameters[3]
+    best = max(candidates, key=itemgetter(3))
+    if not return_both:
+        return best
+    other = max((c for c in candidates if c[2] != best[2]), key=itemgetter(3))
+    return best, other
 
 
 def fast_alignment_3d(vol1, vol2, inds_to_align, inds_to_ref, Rots, Nprojs, starting_t, log=None, show_log=False):
@@ -245,6 +248,10 @@ def fast_alignment_3d(vol1, vol2, inds_to_align, inds_to_ref, Rots, Nprojs, star
 
 
 def calculate_alignment_parameters(vol1_ds, vol2_ds, R_est, R_est_J):
+    return max(_alignment_candidates(vol1_ds, vol2_ds, R_est, R_est_J), key=itemgetter(3))
+
+
+def _alignment_candidates(vol1_ds, vol2_ds, R_est, R_est_J):
     vol2_aligned_ds = fastrotate3d.fastrotate3d(vol2_ds, R_est)
     vol2_aligned_J_ds = fastrotate3d.fastrotate3d(vol2_ds, R_est_J)
 
@@ -262,18 +269,9 @@ def calculate_alignment_parameters(vol1_ds, vol2_ds, R_est, R_est_J):
     no1 = round(calculate_chimerax_correlation(vol1_ds, vol2_aligned_ds, center_data=False), 4)
     no2 = round(calculate_chimerax_correlation(vol1_ds, vol2_aligned_J_ds, center_data=False), 4)
 
-    # Check if volumes are reflected:
-    reflect = 0
-    corr_v = no1
-    if no2 > no1:
-        J3 = np.diag([1, 1, -1])
-        corr_v = no2
-        R_est = R_est_J
-        R_est = J3 @ R_est @ J3
-        estdx_ds = estdx_J_ds
-        reflect = 1
-
-    return R_est, estdx_ds, reflect, corr_v
+    # Express reflection before rotation, as expected by both pose consumers.
+    J3 = np.diag([1, 1, -1])
+    return [(R_est, estdx_ds, 0, no1), (J3 @ R_est_J @ J3, estdx_J_ds, 1, no2)]
 
 
 def align_original_volumes(R_est, align_in_place, log, show_log, starting_t, vol1, vol2):
