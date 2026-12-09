@@ -14,7 +14,7 @@ flowchart TD
     G -->|Save| H["Full-size MRC in the reference scene frame"]
 ```
 
-Starting poses include the identity, principal-axis candidates that allow a change of handedness, and an EMalign estimate using 25 projections on a 64³ grid. Fit smooths each reduced map with a Gaussian of σ = 4 Å and selects query voxels using the 98.5th percentile of the smoothed query. The final sampling uses trilinear interpolation. [Pose search](../src/v3_solver.py) · [Refinement and sampling](../src/v3.py)
+Starting poses include the identity, principal-axis candidates that allow a change of handedness, and both handedness candidates from one EMalign estimate using 25 projections on a 64³ grid. Fit smooths each reduced map with a Gaussian of σ = 4 Å and selects query voxels using the 98.5th percentile of the smoothed query. The final sampling uses trilinear interpolation. [Pose search](../src/v3_solver.py) · [Refinement and sampling](../src/v3.py)
 
 ## Large-map measurements
 
