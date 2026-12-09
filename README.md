@@ -1,13 +1,13 @@
 # EMalign for ChimeraX
 
-EMalign 0.3.0 uses V3–200 to align two density maps of the same structure. The maps must be finite real volumes with equally sized cubic arrays, orthogonal grid axes and positive voxel spacings. Each grid may have its own origin, per-axis spacing and rotation. The models may have independent positions in the scene.
+EMalign 0.3.1 uses V3–200 to align two density maps of the same structure. The maps must be finite real volumes with cubic arrays, orthogonal grid axes and positive voxel spacings. The reference and query may differ in box size and voxel size; the aligned query is placed on the reference grid. Each grid may have its own origin, per-axis spacing and rotation. The models may have independent positions in the scene.
 
 ## Install in ChimeraX
 
-The release checks use ChimeraX 1.12 on Linux x86_64. A clean installation needs network access to download FINUFFT from PyPI. The tested version is 2.5.1. For a local wheel, enter the following in the ChimeraX command line, substituting the wheel's path, then restart ChimeraX.
+The release checks use ChimeraX 1.12 on Linux x86_64. A clean installation needs network access to download FINUFFT from PyPI. The 0.3.1 benchmark used FINUFFT 2.5.0 and NumPy 1.26.4. For a local wheel, enter the following in the ChimeraX command line, substituting the wheel's path, then restart ChimeraX.
 
 ```text
-toolshed install "/path/to/chimerax_emalign-0.3.0-py3-none-any.whl"
+toolshed install "/path/to/chimerax_emalign-0.3.1-py3-none-any.whl"
 ```
 
 To build the wheel from a clean source checkout, use the directory containing `bundle_info.xml`. The wheel is written under `dist/`. The bundle declares FINUFFT, SciPy, NumPy and the required ChimeraX modules as dependencies.
@@ -27,7 +27,7 @@ save "/path/to/aligned-2660.mrc" models #2 format mrc
 open "/path/to/aligned-2660.mrc"
 ```
 
-**Align** and the basic command both enable **Refine with Fit in Map**. Use the first command for a final alignment. The second explicitly requests the coarse alignment, which can have a larger positional error.
+**Align** and the basic command both enable **Refine with Fit in Map**, which, as in EMalign 0.1.x, runs ChimeraX Fit in Map (correlation, envelope at the query's contour) after the EMalign alignment. Use the first command for a final alignment. The second requests the alignment without Fit in Map, which can have a larger positional error.
 
 ```text
 volume emalign #1 queryMap #2
@@ -38,9 +38,9 @@ Run each comparison from the original query. Successful alignment replaces the o
 
 ## What V3 computes
 
-[Alignment pipeline diagram and measured performance](docs/pipeline-and-performance.md)
+[Earlier 0.3.0 pipeline diagram and performance measurements](docs/pipeline-and-performance.md)
 
-The CPU search uses working grids capped at 100³ and 200³. One starting pose comes from 25 projections on a 64³ grid. Refinement averages each input onto a grid capped at 120³, applies a Gaussian with σ = 4 Å, and uses the 98.5th percentile of the processed query density as its envelope level. The final sampling step uses the original query and the composed transform. On symmetric maps a good density fit may select a symmetry-equivalent subunit.
+The CPU search uses working grids capped at 100³ and 200³. Its 64³ projection estimate supplies reflected and unreflected poses. The solver also tests orientations derived from axes in the reference and query, then ranks candidates on fresh density samples at the finest working grid. By default, ChimeraX Fit in Map refines the selected pose using the displayed query contour. EMalign applies the final transform to the original query and writes its density on the reference grid. If the query has no surface contour, the command reports a warning and uses reduced-grid refinement. On symmetric maps, several poses can give the same density fit.
 
 The ChimeraX tool uses CPU rendering. The Linux experiment CLI also offers NVIDIA OpenCL rendering. [Standalone CLI and benchmark](experiments/v3-200/README.md) · [0.3.0 acceptance checks](docs/v3-only-acceptance.md) · [Earlier V3 measurements](docs/v3-release-validation.md)
 

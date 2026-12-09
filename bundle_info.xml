@@ -4,7 +4,7 @@ When uploaded to the ChimeraX toolshed, the bundle will be displayed without the
 -->
 
 <BundleInfo name="ChimeraX-EMalign"
-	    version="0.3.0" package="chimerax.emalign"
+	    version="0.3.1" package="chimerax.emalign"
   	    minSessionVersion="1" maxSessionVersion="1">
 
   <!-- Additional information about bundle source -->
@@ -16,7 +16,7 @@ When uploaded to the ChimeraX toolshed, the bundle will be displayed without the
        Description is a full multi-line description -->
   <Synopsis>EM alignment algorithm</Synopsis>
   <Description>
-Align density maps by rotation, translation and reflection using V3–200, with optional reduced-grid refinement.
+Align density maps by rotation, translation and reflection using V3–200, with ChimeraX Fit in Map refinement enabled by default.
   </Description>
 
   <!-- Categories is a list where this bundle should appear -->
@@ -34,7 +34,7 @@ Align density maps by rotation, translation and reflection using V3–200, with 
     <Dependency name="ChimeraX-MapData" version="~=2.0"/>
     <Dependency name="ChimeraX-MapFit" version="~=2.0"/>
     <Dependency name="ChimeraX-UI" version="~=1.0"/>
-    <Dependency name="numpy" version="~=1.17"/>
+    <Dependency name="numpy" version=">=1.17"/>
     <Dependency name="scipy" version="~=1.4"/>
     <Dependency name="finufft"/>
   </Dependencies>
